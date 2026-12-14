@@ -1,3 +1,6 @@
+> [!NOTE]
+> The complete source is stored in `source-bundle/` for transfer. After cloning, run `python restore-source.py` in the repository root to restore the app and mobile files before following the setup instructions below.
+
 <div align="center">
   <img src="logo.svg" alt="Kinloop" width="260">
   <h1>Kinloop</h1>
