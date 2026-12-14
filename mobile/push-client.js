@@ -19,6 +19,19 @@
     return data;
   };
   const platform = () => capacitor.getPlatform() === 'ios' ? 'ios' : 'android';
+  const androidChannelId = 'kinloop_activity';
+
+  async function configureNotificationChannel() {
+    if (platform() !== 'android') return;
+    if (typeof plugin.createChannel !== 'function') throw new Error('This Kinloop build cannot configure Android notifications. Update the app and try again.');
+    await plugin.createChannel({
+      id: androidChannelId,
+      name: 'Kinloop activity',
+      description: 'Direct messages, follows and community invitations.',
+      importance: 4,
+      vibration: true
+    });
+  }
 
   async function saveDevice(token) {
     registeredToken = token;
@@ -37,6 +50,7 @@
   }
   async function permissionAndRegister() {
     await setupListeners();
+    await configureNotificationChannel();
     let permission = await plugin.checkPermissions();
     if (permission.receive === 'prompt' || permission.receive === 'prompt-with-rationale') {
       permission = await plugin.requestPermissions();
@@ -136,8 +150,12 @@
     addSettingsButton();
     try {
       const prefs = await api('/push/preferences');
-      if (prefs.enabled) { await setupListeners(); await plugin.register(); }
-    } catch (_) {}
+      if (prefs.enabled) {
+        await setupListeners();
+        await configureNotificationChannel();
+        await plugin.register();
+      }
+    } catch (_) { window.dispatchEvent(new CustomEvent('kinloop-push-error')); }
   });
   // App scripts may have already fired DOMContentLoaded before this script is evaluated.
   if (document.readyState !== 'loading') document.dispatchEvent(new Event('DOMContentLoaded'));
