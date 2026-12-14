@@ -226,3 +226,21 @@ There is no contribution or release process documented yet; open an issue or pul
   <sub>Kinloop · an early-stage project. No affiliation with or endorsement by other social-network platforms is implied.</sub>
 </div>
 
+### Railway private-beta configuration
+
+This branch adds a safer **private-beta deployment baseline**, not a claim that the app is production-ready. Railway should mount its persistent volume at `/data`; the production default database is `/data/kinloop.sqlite3`. `railway.toml` starts Gunicorn (one worker, four threads) and probes `/healthz`. Keep the project at zero replicas when not in use if desired; Railway usage and volume billing depend on the account's current plan, so verify costs in Railway before enabling service.
+
+Set these Railway service variables before starting a production deployment:
+
+- `KINLOOP_ENV=production`
+- `SECRET_KEY` — generate a unique random secret of at least 32 bytes; never commit or share it.
+- `COOKIE_SECURE=1`
+- `KINLOOP_PUBLIC_ORIGIN=https://<the-exact-Railway-domain>` — no path or trailing slash.
+- `KINLOOP_INVITE_CODES` — comma-separated, high-entropy, single-use codes; use one per intended account, share each privately, and rotate by replacing the list. Used codes are recorded as hashes in SQLite. Registration is denied when a code is missing, invalid, or already used.
+- `DATABASE_PATH` is optional; if set in production, it must remain inside `/data`.
+
+Set `KINLOOP_CORS_ORIGINS` only when needed, to a comma-separated exact allowlist. Native Capacitor clients additionally require `KINLOOP_MOBILE_CORS=1`, `COOKIE_SECURE=1`, and exact origins (for example `capacitor://localhost` and only the actual app origins). Mobile session persistence still needs real-device testing. Do not enable mobile CORS unless required.
+
+Production fails to start if required secrets, the public HTTPS origin, invite codes, secure cookies, or the mounted-volume database path are missing. Requests are HTTPS-only behind one trusted Railway proxy hop, cookie-authenticated unsafe API requests require an allowed Origin, and API responses are no-store. SQLite-backed per-IP write limits apply (registration 8/hour, login 12/15 minutes, direct messages 40/minute, other writes 120/minute). Do not weaken these checks just to make a health probe pass; `/healthz` is the only HTTP exception.
+
+This is still an early beta: there is no email verification, account recovery, moderation, message end-to-end encryption, database encryption at rest, backup/restore automation, or comprehensive security audit. SQLite is a single-node/single-volume choice, rate limits can be bypassed by distributed sources, and the proxy trust setting assumes exactly one trusted Railway proxy in front of Gunicorn. Never use this beta for highly sensitive conversations or data. Do not push or deploy this branch without a separate review and explicit deployment approval.

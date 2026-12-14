@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 from flask import Flask, g, jsonify, request, send_file, session
 from werkzeug.security import check_password_hash, generate_password_hash
+from werkzeug.middleware.proxy_fix import ProxyFix
 
 BASE_DIR = Path(__file__).resolve().parent
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{3,30}$")
@@ -117,6 +118,16 @@ CREATE TABLE IF NOT EXISTS push_deliveries (
     sent_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS push_deliveries_user_idx ON push_deliveries(user_id, sent_at DESC);
+CREATE TABLE IF NOT EXISTS used_invites (
+    code_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL UNIQUE REFERENCES users(id) ON DELETE CASCADE,
+    used_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rate_limits (
+    bucket TEXT PRIMARY KEY,
+    window_start INTEGER NOT NULL,
+    hits INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -173,12 +184,21 @@ def parse_cors_origins(value: str | list[str] | tuple[str, ...] | None) -> set[s
 
 def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     app = Flask(__name__, static_folder=None)
+    environment = os.environ.get("KINLOOP_ENV", os.environ.get("RAILWAY_ENVIRONMENT", "development")).lower()
+    production = environment in {"production", "prod"}
+    default_database = "/data/kinloop.sqlite3" if production else str(BASE_DIR / "instance" / "social.sqlite3")
     app.config.from_mapping(
-        DATABASE=os.environ.get("DATABASE_PATH", str(BASE_DIR / "instance" / "social.sqlite3")),
-        SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_urlsafe(48),
+        DATABASE=os.environ.get("DATABASE_PATH", default_database),
+        SECRET_KEY=os.environ.get("SECRET_KEY") or (None if production else secrets.token_urlsafe(48)),
+        KINLOOP_ENV=environment,
+        KINLOOP_PUBLIC_ORIGIN=os.environ.get("KINLOOP_PUBLIC_ORIGIN", ""),
+        KINLOOP_INVITE_CODES=os.environ.get("KINLOOP_INVITE_CODES", ""),
+        KINLOOP_REQUIRE_INVITE=production,
+        KINLOOP_RATE_LIMIT_ENABLED=True,
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
         SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "0").lower() in {"1", "true", "yes"},
+        PERMANENT_SESSION_LIFETIME=14 * 24 * 60 * 60,
         KINLOOP_CORS_ORIGINS=os.environ.get("KINLOOP_CORS_ORIGINS", ""),
         KINLOOP_MOBILE_CORS=os.environ.get("KINLOOP_MOBILE_CORS", "0").lower() in {"1", "true", "yes"},
         MAX_CONTENT_LENGTH=64 * 1024,
@@ -188,6 +208,25 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     )
     if test_config:
         app.config.update(test_config)
+    production = str(app.config["KINLOOP_ENV"]).lower() in {"production", "prod"}
+    if production and (not test_config or "KINLOOP_REQUIRE_INVITE" not in test_config):
+        app.config["KINLOOP_REQUIRE_INVITE"] = True
+
+    public_origin = str(app.config["KINLOOP_PUBLIC_ORIGIN"]).rstrip("/")
+    if production:
+        secret_key = app.config.get("SECRET_KEY")
+        if not isinstance(secret_key, str) or len(secret_key.encode()) < 32:
+            raise ValueError("Production requires SECRET_KEY with at least 32 bytes")
+        if not app.config["SESSION_COOKIE_SECURE"]:
+            raise ValueError("Production requires COOKIE_SECURE=1")
+        parsed_public = urlparse(public_origin)
+        if parsed_public.scheme != "https" or not parsed_public.netloc or parsed_public.path or parsed_public.query or parsed_public.fragment:
+            raise ValueError("Production requires KINLOOP_PUBLIC_ORIGIN as an exact https:// origin")
+        if not str(app.config["KINLOOP_INVITE_CODES"]).strip():
+            raise ValueError("Production requires KINLOOP_INVITE_CODES; registration is fail-closed")
+        if not app.config.get("TESTING") and not Path(app.config["DATABASE"]).resolve().is_relative_to(Path("/data")):
+            raise ValueError("Production DATABASE_PATH must be inside the mounted /data volume")
+        app.config["TRUSTED_HOSTS"] = [parsed_public.netloc]
 
     cors_origins = parse_cors_origins(app.config["KINLOOP_CORS_ORIGINS"])
     mobile_cors = bool(app.config["KINLOOP_MOBILE_CORS"])
@@ -195,15 +234,24 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         raise ValueError("Mobile CORS requires SESSION_COOKIE_SECURE=True; serve the API over HTTPS")
     if mobile_cors:
         app.config["SESSION_COOKIE_SAMESITE"] = "None"
+    if production:
+        app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1, x_host=1)
 
     @app.before_request
-    def enforce_cors_origin():
-        origin = request.headers.get("Origin")
-        if not origin or not request.path.startswith("/api/"):
+    def enforce_transport_and_origin():
+        if production and request.endpoint != "health" and not request.is_secure:
+            return jsonify(error="HTTPS is required"), 400
+        if not request.path.startswith("/api/"):
             return None
-        if origin not in cors_origins:
+        origin = request.headers.get("Origin")
+        same_origin = bool(origin and origin.rstrip("/") == (public_origin if production else request.host_url.rstrip("/")))
+        allowed_origin = same_origin or bool(origin and origin.rstrip("/") in cors_origins)
+        unsafe = request.method in {"POST", "PUT", "PATCH", "DELETE"}
+        if production and unsafe and not allowed_origin:
+            return jsonify(error="A same-origin or explicitly allowed Origin is required"), 403
+        if origin and not allowed_origin:
             return jsonify(error="Origin is not allowed"), 403
-        if mobile_cors and not request.is_secure:
+        if origin and origin.rstrip("/") in cors_origins and mobile_cors and not request.is_secure:
             return jsonify(error="Mobile API requests require HTTPS"), 400
         if request.method == "OPTIONS":
             method = request.headers.get("Access-Control-Request-Method", "").upper()
@@ -217,6 +265,12 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         if request.path.startswith("/api/"):
             # API responses may contain account or private social data; never cache them.
             response.headers["Cache-Control"] = "no-store"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=()"
+        if production and request.is_secure:
+            response.headers["Strict-Transport-Security"] = "max-age=31536000"
         origin = request.headers.get("Origin")
         if origin and request.path.startswith("/api/") and origin in cors_origins:
             response.headers["Access-Control-Allow-Origin"] = origin
@@ -241,6 +295,38 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     @app.before_request
     def open_db() -> None:
         g.db = connect_db()
+
+    @app.before_request
+    def apply_rate_limits():
+        if request.endpoint == "health" or request.method in {"GET", "HEAD", "OPTIONS"}:
+            return None
+        if not app.config.get("KINLOOP_RATE_LIMIT_ENABLED", True):
+            return None
+        now = int(datetime.now(timezone.utc).timestamp())
+        if request.path == "/api/register":
+            group, limit, period = "register", 8, 3600
+        elif request.path == "/api/login":
+            group, limit, period = "login", 12, 900
+        elif request.path.startswith("/api/messages/"):
+            group, limit, period = "message", 40, 60
+        else:
+            group, limit, period = "write", 120, 60
+        window = now // period * period
+        remote = request.remote_addr or "unknown"
+        digest = hmac.new(str(app.config["SECRET_KEY"]).encode(), remote.encode(), hashlib.sha256).hexdigest()
+        bucket = f"{group}:{digest}"
+        row = db().execute("SELECT window_start, hits FROM rate_limits WHERE bucket=?", (bucket,)).fetchone()
+        hits = row["hits"] + 1 if row and row["window_start"] == window else 1
+        db().execute("INSERT INTO rate_limits(bucket, window_start, hits) VALUES (?, ?, ?) "
+                     "ON CONFLICT(bucket) DO UPDATE SET window_start=excluded.window_start, hits=excluded.hits",
+                     (bucket, window, hits))
+        db().commit()
+        if hits > limit:
+            response = jsonify(error="Too many requests; try again later")
+            response.status_code = 429
+            response.headers["Retry-After"] = str(period - now % period)
+            return response
+        return None
 
     @app.teardown_appcontext
     def close_db(_error: BaseException | None = None) -> None:
@@ -374,6 +460,11 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             logging.getLogger(__name__).warning("Kinloop push provider unavailable or misconfigured")
             return False
 
+    @app.get("/healthz")
+    def health():
+        db().execute("SELECT 1").fetchone()
+        return jsonify(ok=True)
+
     @app.get("/")
     def index():
         index_path = BASE_DIR / "index.html"
@@ -426,6 +517,15 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         password = data.get("password")
         if not all(isinstance(x, str) for x in (name, username, email, password)):
             return error("name, username, email and password are required", 400)
+        invite_code = data.get("invite_code", "")
+        if app.config.get("KINLOOP_REQUIRE_INVITE"):
+            configured = {code.strip() for code in str(app.config["KINLOOP_INVITE_CODES"]).split(",") if code.strip()}
+            if not isinstance(invite_code, str) or not invite_code.strip() or not any(
+                    hmac.compare_digest(invite_code.strip(), code) for code in configured):
+                return error("A valid unused invite code is required", 403)
+            invite_hash = hashlib.sha256(invite_code.strip().encode()).hexdigest()
+        else:
+            invite_hash = None
         name, username, email = name.strip(), username.strip(), email.strip().lower()
         if not name or len(name) > 80:
             return error("Name must be 1–80 characters", 400)
@@ -436,15 +536,25 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         if len(password) < 8 or len(password) > 128:
             return error("Password must be 8–128 characters", 400)
         try:
+            if invite_hash:
+                db().execute("BEGIN IMMEDIATE")
+                used = db().execute("SELECT 1 FROM used_invites WHERE code_hash=?", (invite_hash,)).fetchone()
+                if used:
+                    db().rollback()
+                    return error("A valid unused invite code is required", 403)
             cur = db().execute(
                 "INSERT INTO users(name, username, email, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
                 (name, username, email, generate_password_hash(password), utc_now()),
             )
+            if invite_hash:
+                db().execute("INSERT INTO used_invites(code_hash, user_id, used_at) VALUES (?, ?, ?)",
+                             (invite_hash, cur.lastrowid, utc_now()))
             db().commit()
         except sqlite3.IntegrityError:
             db().rollback()
             return error("Email or username is already registered", 409)
         session.clear()
+        session.permanent = True
         session["user_id"] = cur.lastrowid
         created = db().execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
         return jsonify(user=user_payload(created, created["id"])), 201
@@ -458,6 +568,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         if user is None or not check_password_hash(user["password_hash"], data["password"]):
             return error("Invalid email or password", 401)
         session.clear()
+        session.permanent = True
         session["user_id"] = user["id"]
         return jsonify(user=user_payload(user, user["id"]))
 
@@ -903,6 +1014,12 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         return error("Request body is too large", 413)
 
     init_db()
+    if app.config["DATABASE"] != ":memory:":
+        try:
+            os.chmod(app.config["DATABASE"], 0o600)
+        except OSError:
+            if production:
+                raise
     return app
 
 
