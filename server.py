@@ -13,7 +13,7 @@ import os
 import re
 import secrets
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -38,6 +38,13 @@ CREATE TABLE IF NOT EXISTS users (
     bio TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    token_hash TEXT PRIMARY KEY,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS auth_sessions_expiry_idx ON auth_sessions(expires_at);
 CREATE TABLE IF NOT EXISTS posts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -291,6 +298,8 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         Path(app.config["DATABASE"]).parent.mkdir(parents=True, exist_ok=True)
         with connect_db() as conn:
             conn.executescript(SCHEMA)
+            # Expired sessions cannot authenticate, but remove their records on startup.
+            conn.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (utc_now(),))
 
     @app.before_request
     def open_db() -> None:
@@ -346,9 +355,32 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
 
     def require_user() -> sqlite3.Row | None:
         user_id = session.get("user_id")
-        if not isinstance(user_id, int):
+        token = session.get("session_id")
+        # Legacy signed cookies only had user_id. Reject them after this upgrade.
+        if not isinstance(user_id, int) or not isinstance(token, str) or not 32 <= len(token) <= 128:
             return None
-        return db().execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+        token_hash = hashlib.sha256(token.encode("ascii", errors="ignore")).hexdigest()
+        return db().execute(
+            """SELECT users.* FROM users JOIN auth_sessions
+               ON auth_sessions.user_id = users.id
+               WHERE users.id = ? AND auth_sessions.token_hash = ? AND auth_sessions.expires_at > ?""",
+            (user_id, token_hash, utc_now()),
+        ).fetchone()
+
+    def issue_session(user_id: int) -> None:
+        """Create a distinct, durable revocation handle for this login/device."""
+        token = secrets.token_urlsafe(32)
+        now = datetime.now(timezone.utc)
+        expires_at = (now + timedelta(seconds=int(app.permanent_session_lifetime.total_seconds()))).isoformat(
+            timespec="seconds").replace("+00:00", "Z")
+        db().execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (utc_now(),))
+        db().execute("INSERT INTO auth_sessions(token_hash, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
+                     (hashlib.sha256(token.encode("ascii")).hexdigest(), user_id, utc_now(), expires_at))
+        db().commit()
+        session.clear()
+        session.permanent = True
+        session["user_id"] = user_id
+        session["session_id"] = token
 
     def user_payload(user: sqlite3.Row, viewer_id: int | None = None) -> dict[str, Any]:
         counts = db().execute(
@@ -553,9 +585,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         except sqlite3.IntegrityError:
             db().rollback()
             return error("Email or username is already registered", 409)
-        session.clear()
-        session.permanent = True
-        session["user_id"] = cur.lastrowid
+        issue_session(cur.lastrowid)
         created = db().execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
         return jsonify(user=user_payload(created, created["id"])), 201
 
@@ -567,15 +597,17 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         user = db().execute("SELECT * FROM users WHERE email = ? COLLATE NOCASE", (data["email"].strip(),)).fetchone()
         if user is None or not check_password_hash(user["password_hash"], data["password"]):
             return error("Invalid email or password", 401)
-        session.clear()
-        session.permanent = True
-        session["user_id"] = user["id"]
+        issue_session(user["id"])
         return jsonify(user=user_payload(user, user["id"]))
 
     @app.post("/api/logout")
     def logout():
         user = require_user()
         if user is not None:
+            token = session.get("session_id")
+            if isinstance(token, str):
+                token_hash = hashlib.sha256(token.encode("ascii", errors="ignore")).hexdigest()
+                db().execute("DELETE FROM auth_sessions WHERE token_hash=? AND user_id=?", (token_hash, user["id"]))
             # A shared device must not continue receiving one account's alerts after logout.
             db().execute("DELETE FROM push_devices WHERE user_id=?", (user["id"],))
             db().commit()

@@ -2,6 +2,7 @@
 (() => {
   'use strict';
   const KEY = 'kinloop.backend-origin.v1';
+  const DEFAULT_BACKEND = 'https://welcoming-tranquility-production-6b178da7.up.railway.app';
   const clean = value => {
     const parsed = new URL(String(value || '').trim());
     if (parsed.protocol !== 'https:') throw new Error('Use the HTTPS address of your deployed Kinloop server.');
@@ -11,7 +12,7 @@
   };
 
   let saved = '';
-  try { saved = clean(localStorage.getItem(KEY) || ''); } catch (_) { saved = ''; }
+  try { saved = clean(localStorage.getItem(KEY) || DEFAULT_BACKEND); } catch (_) { saved = clean(DEFAULT_BACKEND); }
   window.KINLOOP_API_BASE = saved;
 
   // This static UI uses inline JS/CSS, local resources and one configured API host.
