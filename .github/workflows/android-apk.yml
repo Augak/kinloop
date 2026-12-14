@@ -1,0 +1,70 @@
+name: Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "index.html"
+      - "mobile/**"
+      - "icons/**"
+      - "icon-square.png"
+      - "logo.svg"
+      - ".github/workflows/android-apk.yml"
+
+jobs:
+  build-debug-apk:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Install Capacitor dependencies
+        working-directory: mobile
+        run: npm install --no-audit --no-fund
+      - name: Prepare bundled web UI
+        working-directory: mobile
+        run: npm run prepare:web
+      - name: Generate Android project
+        working-directory: mobile
+        run: npx cap add android
+      - name: Sync Android project
+        working-directory: mobile
+        run: npx cap sync android
+      - name: Build debug APK
+        working-directory: mobile/android
+        run: ./gradlew --no-daemon assembleDebug
+      - name: Verify APK package and integrity
+        working-directory: mobile/android
+        run: |
+          apk=app/build/outputs/apk/debug/app-debug.apk
+          test -s "$apk"
+          unzip -t "$apk"
+          aapt_path=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)
+          test -x "$aapt_path"
+          "$aapt_path" dump badging "$apk" | tee apk-manifest.txt
+          grep -q "package: name=org.kinloop.app" apk-manifest.txt
+          sha256sum "$apk"
+      - name: Upload debug APK preview
+        uses: actions/upload-artifact@v4
+        with:
+          name: kinloop-android-debug-apk-preview
+          path: mobile/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
