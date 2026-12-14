@@ -5,7 +5,34 @@ from pathlib import Path
 
 from cryptography.fernet import Fernet
 
-from server import create_app
+from types import SimpleNamespace
+
+from server import build_push_message, create_app
+
+
+class PushPayloadTests(unittest.TestCase):
+    def test_alert_payload_uses_background_display_configuration_for_both_platforms(self):
+        def value(**kwargs):
+            return SimpleNamespace(**kwargs)
+
+        messaging = SimpleNamespace(
+            Message=value,
+            Notification=value,
+            AndroidConfig=value,
+            AndroidNotification=value,
+            APNSConfig=value,
+            APNSPayload=value,
+            Aps=value,
+        )
+        message = build_push_message(messaging, "device-token", "Kinloop activity", "A new message")
+        self.assertEqual(message.token, "device-token")
+        self.assertEqual((message.notification.title, message.notification.body), ("Kinloop activity", "A new message"))
+        self.assertEqual(message.android.priority, "high")
+        self.assertEqual(message.android.notification.channel_id, "kinloop_activity")
+        self.assertEqual(message.apns.headers["apns-push-type"], "alert")
+        self.assertEqual(message.apns.headers["apns-priority"], "10")
+        self.assertEqual(message.apns.payload.aps.sound, "default")
+        self.assertFalse(hasattr(message.apns.payload.aps, "content_available"))
 
 
 class PushApiTests(unittest.TestCase):
