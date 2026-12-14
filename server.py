@@ -135,6 +135,24 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def build_push_message(messaging: Any, token: str, title: str, body: str) -> Any:
+    """Build an alert push that the OS can display while the app is backgrounded."""
+    return messaging.Message(
+        notification=messaging.Notification(title=title, body=body),
+        token=token,
+        android=messaging.AndroidConfig(
+            priority="high",
+            notification=messaging.AndroidNotification(
+                channel_id="kinloop_activity",
+            ),
+        ),
+        apns=messaging.APNSConfig(
+            headers={"apns-push-type": "alert", "apns-priority": "10"},
+            payload=messaging.APNSPayload(aps=messaging.Aps(sound="default")),
+        ),
+    )
+
+
 def parse_cors_origins(value: str | list[str] | tuple[str, ...] | None) -> set[str]:
     """Parse an exact origin allowlist. Wildcards and URLs with paths are invalid."""
     if not value:
@@ -343,7 +361,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
             for device in devices:
                 try:
                     token = cipher.decrypt(device["token_ciphertext"].encode()).decode()
-                    messaging.send(messaging.Message(notification=messaging.Notification(title=title, body=body), token=token), app=firebase_app)
+                    messaging.send(build_push_message(messaging, token, title, body), app=firebase_app)
                     sent = True
                 except Exception:
                     # Keep provider errors/tokens out of API responses and logs.
