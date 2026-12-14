@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 64 64" role="img" aria-labelledby="title desc">
+  <title id="title">Kinloop app icon</title>
+  <desc id="desc">Interwoven community loops in white and blue on a deep navy square.</desc>
+  <rect width="64" height="64" rx="15" fill="#102b4e"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="6">
+    <path d="M24 10C15.2 10 8 19.85 8 32s7.2 22 16 22 16-9.85 16-22S32.8 10 24 10Z" stroke="#fff"/>
+    <path d="M40 10c8.8 0 16 9.85 16 22s-7.2 22-16 22-16-9.85-16-22S31.2 10 40 10Z" stroke="#61b8f0"/>
+  </g>
+</svg>
