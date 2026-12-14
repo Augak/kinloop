@@ -6,6 +6,9 @@ rate limiting, backups, logging, and CSRF controls appropriate to the client.
 """
 from __future__ import annotations
 
+import hashlib
+import hmac
+import logging
 import os
 import re
 import secrets
@@ -93,6 +96,27 @@ CREATE TABLE IF NOT EXISTS notifications (
     read INTEGER NOT NULL DEFAULT 0 CHECK (read IN (0, 1))
 );
 CREATE INDEX IF NOT EXISTS notifications_recipient_idx ON notifications(recipient_id, created_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS push_preferences (
+    user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+    community_updates INTEGER NOT NULL DEFAULT 1 CHECK (community_updates IN (0, 1)),
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS push_devices (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    token_ciphertext TEXT NOT NULL,
+    platform TEXT NOT NULL CHECK (platform IN ('ios', 'android')),
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS push_devices_user_idx ON push_devices(user_id);
+CREATE TABLE IF NOT EXISTS push_deliveries (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    sent_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS push_deliveries_user_idx ON push_deliveries(user_id, sent_at DESC);
 CREATE TABLE IF NOT EXISTS jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -140,6 +164,8 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         KINLOOP_CORS_ORIGINS=os.environ.get("KINLOOP_CORS_ORIGINS", ""),
         KINLOOP_MOBILE_CORS=os.environ.get("KINLOOP_MOBILE_CORS", "0").lower() in {"1", "true", "yes"},
         MAX_CONTENT_LENGTH=64 * 1024,
+        KINLOOP_PUSH_TOKEN_KEY=os.environ.get("KINLOOP_PUSH_TOKEN_KEY", ""),
+        KINLOOP_PUSH_ADMIN_TOKEN=os.environ.get("KINLOOP_PUSH_ADMIN_TOKEN", ""),
         JSON_SORT_KEYS=False,
     )
     if test_config:
@@ -164,7 +190,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         if request.method == "OPTIONS":
             method = request.headers.get("Access-Control-Request-Method", "").upper()
             headers = {h.strip().lower() for h in request.headers.get("Access-Control-Request-Headers", "").split(",") if h.strip()}
-            if method not in {"GET", "POST", "PATCH", "DELETE"} or not headers.issubset({"accept", "content-type"}):
+            if method not in {"GET", "POST", "PATCH", "PUT", "DELETE"} or not headers.issubset({"accept", "content-type"}):
                 return jsonify(error="CORS preflight is not allowed"), 403
         return None
 
@@ -177,7 +203,7 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         if origin and request.path.startswith("/api/") and origin in cors_origins:
             response.headers["Access-Control-Allow-Origin"] = origin
             response.headers["Access-Control-Allow-Credentials"] = "true"
-            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, PUT, DELETE, OPTIONS"
             response.headers["Access-Control-Allow-Headers"] = "Accept, Content-Type"
             response.headers.add("Vary", "Origin")
         return response
@@ -263,6 +289,9 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                 "INSERT INTO notifications(recipient_id, actor_id, kind, post_id, created_at) VALUES (?, ?, ?, ?, ?)",
                 (recipient_id, actor_id, kind, post_id, utc_now()),
             )
+            db().commit()
+            if kind in {"follow", "message"}:
+                send_push_to_user(recipient_id, "New Kinloop activity", "Someone in your community reached out.")
 
     def message_payload(row: sqlite3.Row) -> dict[str, Any]:
         sender = db().execute("SELECT * FROM users WHERE id = ?", (row["sender_id"],)).fetchone()
@@ -273,6 +302,59 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
     def current_id() -> int | None:
         user = require_user()
         return user["id"] if user else None
+
+    def token_cipher():
+        key = app.config.get("KINLOOP_PUSH_TOKEN_KEY")
+        if not key:
+            return None
+        try:
+            from cryptography.fernet import Fernet
+            return Fernet(key.encode("ascii"))
+        except Exception as exc:
+            raise RuntimeError("KINLOOP_PUSH_TOKEN_KEY is invalid") from exc
+
+    def send_push_to_user(user_id: int, title: str, body: str, community: bool = False) -> bool:
+        """Deliver only to opted-in users, with a hard cap of 3 pushes per rolling day."""
+        pref = db().execute("SELECT enabled, community_updates FROM push_preferences WHERE user_id=?", (user_id,)).fetchone()
+        try:
+            cipher = token_cipher()
+        except RuntimeError:
+            logging.getLogger(__name__).warning("Kinloop push token encryption is misconfigured")
+            return False
+        if not pref or not pref["enabled"] or (community and not pref["community_updates"]) or not cipher:
+            return False
+        if not os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") or not os.environ.get("FIREBASE_PROJECT_ID"):
+            return False
+        since = datetime.now(timezone.utc).timestamp() - 86400
+        recent = db().execute("SELECT COUNT(*) AS n FROM push_deliveries WHERE user_id=? AND sent_at >= ?",
+                              (user_id, datetime.fromtimestamp(since, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"))).fetchone()["n"]
+        if recent >= 3:
+            return False
+        try:
+            import firebase_admin
+            from firebase_admin import credentials, messaging
+            try:
+                firebase_app = firebase_admin.get_app("kinloop")
+            except ValueError:
+                firebase_app = firebase_admin.initialize_app(
+                    credentials.ApplicationDefault(), {"projectId": os.environ["FIREBASE_PROJECT_ID"]}, name="kinloop")
+            devices = db().execute("SELECT id, token_ciphertext FROM push_devices WHERE user_id=?", (user_id,)).fetchall()
+            sent = False
+            for device in devices:
+                try:
+                    token = cipher.decrypt(device["token_ciphertext"].encode()).decode()
+                    messaging.send(messaging.Message(notification=messaging.Notification(title=title, body=body), token=token), app=firebase_app)
+                    sent = True
+                except Exception:
+                    # Keep provider errors/tokens out of API responses and logs.
+                    logging.getLogger(__name__).warning("Kinloop push delivery failed for a device")
+            if sent:
+                db().execute("INSERT INTO push_deliveries(user_id, sent_at) VALUES (?, ?)", (user_id, utc_now()))
+                db().commit()
+            return sent
+        except Exception:
+            logging.getLogger(__name__).warning("Kinloop push provider unavailable or misconfigured")
+            return False
 
     @app.get("/")
     def index():
@@ -363,6 +445,11 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
 
     @app.post("/api/logout")
     def logout():
+        user = require_user()
+        if user is not None:
+            # A shared device must not continue receiving one account's alerts after logout.
+            db().execute("DELETE FROM push_devices WHERE user_id=?", (user["id"],))
+            db().commit()
         session.clear()
         return jsonify(ok=True)
 
@@ -394,6 +481,93 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         db().commit()
         user = db().execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
         return jsonify(user=user_payload(user, user["id"]))
+
+    @app.get("/api/push/preferences")
+    def get_push_preferences():
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        row = db().execute("SELECT enabled, community_updates FROM push_preferences WHERE user_id=?", (user["id"],)).fetchone()
+        return jsonify(enabled=bool(row["enabled"]) if row else False,
+                       community_updates=bool(row["community_updates"]) if row else True,
+                       ready=bool(app.config.get("KINLOOP_PUSH_TOKEN_KEY") and os.environ.get("GOOGLE_APPLICATION_CREDENTIALS") and os.environ.get("FIREBASE_PROJECT_ID")))
+
+    @app.put("/api/push/preferences")
+    def put_push_preferences():
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        data = json_body()
+        if data is None or set(data) - {"enabled", "community_updates"}:
+            return error("Expected enabled and optional community_updates booleans", 400)
+        enabled = data.get("enabled")
+        community = data.get("community_updates", True)
+        if not isinstance(enabled, bool) or not isinstance(community, bool):
+            return error("Preferences must be booleans", 400)
+        db().execute("INSERT INTO push_preferences(user_id, enabled, community_updates, updated_at) VALUES (?, ?, ?, ?) "
+                     "ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled, community_updates=excluded.community_updates, updated_at=excluded.updated_at",
+                     (user["id"], int(enabled), int(community), utc_now()))
+        if not enabled:
+            db().execute("DELETE FROM push_devices WHERE user_id=?", (user["id"],))
+        db().commit()
+        return jsonify(enabled=enabled, community_updates=community)
+
+    @app.post("/api/push/device")
+    def register_push_device():
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        pref = db().execute("SELECT enabled FROM push_preferences WHERE user_id=?", (user["id"],)).fetchone()
+        if not pref or not pref["enabled"]:
+            return error("Enable push notifications first", 403)
+        data = json_body()
+        token = data.get("token") if data else None
+        platform = data.get("platform") if data else None
+        if not isinstance(token, str) or not 20 <= len(token) <= 4096 or platform not in {"ios", "android"}:
+            return error("A valid device token and ios/android platform are required", 400)
+        try:
+            cipher = token_cipher()
+        except RuntimeError:
+            return error("Push token encryption is not configured on this server", 503)
+        if cipher is None:
+            return error("Push token encryption is not configured on this server", 503)
+        digest = hashlib.sha256(token.encode()).hexdigest()
+        encrypted = cipher.encrypt(token.encode()).decode()
+        db().execute("INSERT INTO push_devices(user_id, token_hash, token_ciphertext, platform, updated_at) VALUES (?, ?, ?, ?, ?) "
+                     "ON CONFLICT(token_hash) DO UPDATE SET user_id=excluded.user_id, token_ciphertext=excluded.token_ciphertext, platform=excluded.platform, updated_at=excluded.updated_at",
+                     (user["id"], digest, encrypted, platform, utc_now()))
+        db().commit()
+        return jsonify(ok=True), 201
+
+    @app.delete("/api/push/device")
+    def remove_push_device():
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        data = json_body() or {}
+        token = data.get("token")
+        if token is not None and (not isinstance(token, str) or len(token) > 4096):
+            return error("Invalid device token", 400)
+        if token:
+            db().execute("DELETE FROM push_devices WHERE user_id=? AND token_hash=?",
+                         (user["id"], hashlib.sha256(token.encode()).hexdigest()))
+        else:
+            db().execute("DELETE FROM push_devices WHERE user_id=?", (user["id"],))
+        db().commit()
+        return jsonify(ok=True)
+
+    @app.post("/api/admin/push/community")
+    def send_community_push():
+        secret = app.config.get("KINLOOP_PUSH_ADMIN_TOKEN")
+        supplied = request.headers.get("Authorization", "")
+        if not secret or not hmac.compare_digest(supplied, "Bearer " + secret):
+            return error("Not found", 404)
+        data = json_body()
+        user_id, message = (data or {}).get("user_id"), (data or {}).get("message")
+        if not isinstance(user_id, int) or user_id < 1 or not isinstance(message, str) or not 1 <= len(message.strip()) <= 140:
+            return error("user_id and a 1–140 character message are required", 400)
+        sent = send_push_to_user(user_id, "A Kinloop community invite", message.strip(), community=True)
+        return (jsonify(sent=True), 200) if sent else (jsonify(sent=False, reason="not opted in, no active device, daily limit reached, or provider unavailable"), 202)
 
     @app.get("/api/feed")
     def feed():
