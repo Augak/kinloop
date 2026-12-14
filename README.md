@@ -1,6 +1,3 @@
-> [!NOTE]
-> The complete source is stored in `source-bundle/` for transfer. After cloning, run `python restore-source.py` in the repository root to restore the app and mobile files before following the setup instructions below.
-
 <div align="center">
   <img src="logo.svg" alt="Kinloop" width="260">
   <h1>Kinloop</h1>
@@ -11,7 +8,7 @@
     <img src="https://img.shields.io/badge/Flask-3.x-000000?style=for-the-badge&logo=flask&logoColor=white" alt="Flask 3.x">
     <img src="https://img.shields.io/badge/Database-SQLite-003B57?style=for-the-badge&logo=sqlite&logoColor=white" alt="SQLite database">
   </p>
-  <p><em>Real accounts and persisted interactions; no seeded demo profiles or pretend activity.</em></p>
+  <p><em>Fresh local installs start empty. Screenshots may show fictional demo content.</em></p>
   <img src="icon-square.svg" alt="Kinloop app icon: interwoven loops on navy" width="96">
 </div>
 
@@ -23,8 +20,11 @@
 Kinloop combines a lightweight HTML/CSS/JavaScript interface with a Flask JSON API and SQLite storage. The repository includes an optional Capacitor wrapper for Android and iOS; it is a wrapper around the web UI, **not** a bundled backend or a ready-to-install mobile app.
 
 - [Features](#features)
+- [Screenshots](#screenshots)
 - [Architecture](#architecture)
 - [Run locally](#run-locally)
+- [Progressive web app (PWA)](#progressive-web-app-pwa)
+- [MCP integration](#mcp-integration)
 - [Tests](#tests)
 - [Configuration](#configuration)
 - [Mobile wrapper](#android--ios-wrapper)
@@ -43,6 +43,18 @@ Kinloop combines a lightweight HTML/CSS/JavaScript interface with a Flask JSON A
 - **SQLite persistence:** accounts and interactions survive app restarts in the configured database file.
 
 Kinloop starts with an empty database and no sample accounts. Create a second real account in another browser profile if you want to try interactions between members. There are no media uploads, email verification, password reset flow, moderation tools, or production hosting included.
+
+## Screenshots
+
+<div align="center">
+  <a href="screenshots/kinloop-desktop-feed.png">
+    <img src="screenshots/kinloop-desktop-feed.png" alt="Kinloop desktop feed preview" width="820">
+  </a>
+  <p><em>Desktop feed · captured from the local app</em></p>
+</div>
+
+> [!NOTE]
+> The capture contains fictional sample content and a fictional test login (`mara@kinloop.test`); it is illustrative only, not a real member account or evidence of a hosted service. A fresh local database has no seeded demo accounts. No mobile capture is included yet.
 
 ## Architecture
 
@@ -115,6 +127,14 @@ python -m unittest discover -s tests -v
 
 The tests use temporary SQLite databases and cover registration/authentication, profiles, the feed, social actions, bookmarks, messaging, notifications, job posts, and schema initialization/migration behavior.
 
+## Progressive web app (PWA)
+
+**Available locally:** Kinloop includes a web app manifest, app icons, and a service worker. On a secure origin (HTTPS; `http://localhost` is also treated as secure by browsers), open the site in a supported browser and use its browser-provided **Install app** or **Add to Home Screen** option. No separate PWA build step is required. The service worker caches the public app shell, manifest and icons, but never API responses or personal data. When offline, the shell can show a connection-failure screen; social features still require the Flask backend. Installation and offline behavior have not yet been verified on mobile devices. The development server binds to localhost and is for local testing only; there is no public hosted Kinloop URL at present.
+
+## MCP integration
+
+**Available in this repository:** `mcp_server.py` implements a real stdio MCP adapter for the existing Kinloop API. It offers read-only feed, people, profile, jobs, and own-profile tools by default; posting can be enabled explicitly. It requires a running Kinloop backend and credentials supplied privately to the MCP host; the adapter is not a hosted MCP service and is not connected automatically. See [`MCP.md`](MCP.md) for installation, configuration, safety details, tools, and tests.
+
 ## Configuration
 
 The app reads these optional environment variables:
@@ -180,9 +200,11 @@ Before any public deployment, arrange a proper WSGI server behind HTTPS, stable 
 
 ## Roadmap
 
-Ideas for future work, not delivery commitments:
+The following are **planned, not available today**; they are ideas, not delivery commitments:
 
-- Add production-grade deployment and operational guidance.
+- Build and test distributable native Android and iOS apps (the Capacitor wrapper is source code only; no ready-to-install APK or iOS build is included).
+- Provide a production-ready online hosted backend and deployment/operations setup. Kinloop is not currently hosted online.
+- Explore a dedicated desktop app; the current desktop experience is the responsive web app/PWA, not a separate desktop binary.
 - Strengthen account recovery, abuse prevention, and moderation workflows.
 - Improve automated coverage and accessibility across web and mobile.
 - Validate the native wrapper's server-session behavior on physical Android and iOS devices.

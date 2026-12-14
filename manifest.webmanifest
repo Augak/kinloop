@@ -1,0 +1,19 @@
+{
+  "id": "/",
+  "name": "Kinloop — your professional community",
+  "short_name": "Kinloop",
+  "description": "A professional community for sharing what people are learning, building, and thinking through.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
+  "background_color": "#f3f5f2",
+  "theme_color": "#f3f5f2",
+  "icons": [
+    { "src": "/icons/kinloop-180.png", "sizes": "180x180", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/kinloop-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/kinloop-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "/icons/kinloop-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

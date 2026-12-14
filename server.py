@@ -1,0 +1,721 @@
+"""Small Flask + SQLite backend for the professional-social MVP.
+
+Development/local use only. Before deployment, configure a strong SECRET_KEY,
+serve behind HTTPS, set COOKIE_SECURE=1, and add operational protections such as
+rate limiting, backups, logging, and CSRF controls appropriate to the client.
+"""
+from __future__ import annotations
+
+import os
+import re
+import secrets
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+from flask import Flask, g, jsonify, request, send_file, session
+from werkzeug.security import check_password_hash, generate_password_hash
+
+BASE_DIR = Path(__file__).resolve().parent
+USERNAME_RE = re.compile(r"^[a-zA-Z0-9_]{3,30}$")
+EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+
+SCHEMA = """
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    email TEXT NOT NULL COLLATE NOCASE UNIQUE,
+    password_hash TEXT NOT NULL,
+    headline TEXT NOT NULL DEFAULT '',
+    bio TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS posts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS posts_created_idx ON posts(created_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS likes (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, post_id)
+);
+CREATE TABLE IF NOT EXISTS reposts (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, post_id)
+);
+CREATE TABLE IF NOT EXISTS replies (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS replies_post_idx ON replies(post_id, created_at, id);
+CREATE TABLE IF NOT EXISTS follows (
+    follower_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    following_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (follower_id, following_id),
+    CHECK (follower_id <> following_id)
+);
+CREATE TABLE IF NOT EXISTS bookmarks (
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (user_id, post_id)
+);
+CREATE TABLE IF NOT EXISTS messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    sender_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    CHECK (sender_id <> recipient_id)
+);
+CREATE INDEX IF NOT EXISTS messages_conversation_idx ON messages(sender_id, recipient_id, created_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    recipient_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    actor_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('like', 'follow', 'reply', 'message')),
+    post_id INTEGER REFERENCES posts(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    read INTEGER NOT NULL DEFAULT 0 CHECK (read IN (0, 1))
+);
+CREATE INDEX IF NOT EXISTS notifications_recipient_idx ON notifications(recipient_id, created_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    company TEXT NOT NULL,
+    location TEXT NOT NULL,
+    description TEXT NOT NULL,
+    url TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS jobs_created_idx ON jobs(created_at DESC, id DESC);
+"""
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def parse_cors_origins(value: str | list[str] | tuple[str, ...] | None) -> set[str]:
+    """Parse an exact origin allowlist. Wildcards and URLs with paths are invalid."""
+    if not value:
+        return set()
+    entries = value.split(",") if isinstance(value, str) else value
+    origins: set[str] = set()
+    for entry in entries:
+        origin = str(entry).strip().rstrip("/")
+        parsed = urlparse(origin)
+        if (origin == "*" or parsed.scheme not in {"http", "https", "capacitor"}
+                or not parsed.netloc or parsed.username or parsed.password
+                or parsed.path or parsed.query or parsed.fragment
+                or (parsed.scheme == "capacitor" and parsed.netloc != "localhost")):
+            raise ValueError(f"Invalid CORS origin {entry!r}; configure exact origins only")
+        origins.add(origin)
+    return origins
+
+
+def create_app(test_config: dict[str, Any] | None = None) -> Flask:
+    app = Flask(__name__, static_folder=None)
+    app.config.from_mapping(
+        DATABASE=os.environ.get("DATABASE_PATH", str(BASE_DIR / "instance" / "social.sqlite3")),
+        SECRET_KEY=os.environ.get("SECRET_KEY") or secrets.token_urlsafe(48),
+        SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SAMESITE="Lax",
+        SESSION_COOKIE_SECURE=os.environ.get("COOKIE_SECURE", "0").lower() in {"1", "true", "yes"},
+        KINLOOP_CORS_ORIGINS=os.environ.get("KINLOOP_CORS_ORIGINS", ""),
+        KINLOOP_MOBILE_CORS=os.environ.get("KINLOOP_MOBILE_CORS", "0").lower() in {"1", "true", "yes"},
+        MAX_CONTENT_LENGTH=64 * 1024,
+        JSON_SORT_KEYS=False,
+    )
+    if test_config:
+        app.config.update(test_config)
+
+    cors_origins = parse_cors_origins(app.config["KINLOOP_CORS_ORIGINS"])
+    mobile_cors = bool(app.config["KINLOOP_MOBILE_CORS"])
+    if mobile_cors and not app.config["SESSION_COOKIE_SECURE"]:
+        raise ValueError("Mobile CORS requires SESSION_COOKIE_SECURE=True; serve the API over HTTPS")
+    if mobile_cors:
+        app.config["SESSION_COOKIE_SAMESITE"] = "None"
+
+    @app.before_request
+    def enforce_cors_origin():
+        origin = request.headers.get("Origin")
+        if not origin or not request.path.startswith("/api/"):
+            return None
+        if origin not in cors_origins:
+            return jsonify(error="Origin is not allowed"), 403
+        if mobile_cors and not request.is_secure:
+            return jsonify(error="Mobile API requests require HTTPS"), 400
+        if request.method == "OPTIONS":
+            method = request.headers.get("Access-Control-Request-Method", "").upper()
+            headers = {h.strip().lower() for h in request.headers.get("Access-Control-Request-Headers", "").split(",") if h.strip()}
+            if method not in {"GET", "POST", "PATCH", "DELETE"} or not headers.issubset({"accept", "content-type"}):
+                return jsonify(error="CORS preflight is not allowed"), 403
+        return None
+
+    @app.after_request
+    def add_cors_headers(response):
+        if request.path.startswith("/api/"):
+            # API responses may contain account or private social data; never cache them.
+            response.headers["Cache-Control"] = "no-store"
+        origin = request.headers.get("Origin")
+        if origin and request.path.startswith("/api/") and origin in cors_origins:
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Access-Control-Allow-Credentials"] = "true"
+            response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
+            response.headers["Access-Control-Allow-Headers"] = "Accept, Content-Type"
+            response.headers.add("Vary", "Origin")
+        return response
+
+    def connect_db() -> sqlite3.Connection:
+        conn = sqlite3.connect(app.config["DATABASE"], timeout=10)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 10000")
+        return conn
+
+    def init_db() -> None:
+        Path(app.config["DATABASE"]).parent.mkdir(parents=True, exist_ok=True)
+        with connect_db() as conn:
+            conn.executescript(SCHEMA)
+
+    @app.before_request
+    def open_db() -> None:
+        g.db = connect_db()
+
+    @app.teardown_appcontext
+    def close_db(_error: BaseException | None = None) -> None:
+        conn = g.pop("db", None)
+        if conn is not None:
+            conn.close()
+
+    def db() -> sqlite3.Connection:
+        return g.db
+
+    def error(message: str, status: int):
+        return jsonify(error=message), status
+
+    def json_body() -> dict[str, Any] | None:
+        data = request.get_json(silent=True)
+        return data if isinstance(data, dict) else None
+
+    def require_user() -> sqlite3.Row | None:
+        user_id = session.get("user_id")
+        if not isinstance(user_id, int):
+            return None
+        return db().execute("SELECT * FROM users WHERE id = ?", (user_id,)).fetchone()
+
+    def user_payload(user: sqlite3.Row, viewer_id: int | None = None) -> dict[str, Any]:
+        counts = db().execute(
+            """SELECT
+                 (SELECT COUNT(*) FROM follows WHERE following_id = ?) AS followers,
+                 (SELECT COUNT(*) FROM follows WHERE follower_id = ?) AS following,
+                 EXISTS(SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?) AS is_following""",
+            (user["id"], user["id"], viewer_id or -1, user["id"]),
+        ).fetchone()
+        return {
+            "id": user["id"], "name": user["name"], "username": user["username"],
+            "headline": user["headline"], "bio": user["bio"],
+            "followers": counts["followers"], "following": counts["following"],
+            "is_following": bool(counts["is_following"]),
+        }
+
+    def post_payload(post: sqlite3.Row, viewer_id: int | None = None) -> dict[str, Any]:
+        post_id = post["id"]
+        stats = db().execute(
+            """SELECT
+                 (SELECT COUNT(*) FROM likes WHERE post_id = ?) AS likes,
+                 (SELECT COUNT(*) FROM reposts WHERE post_id = ?) AS reposts,
+                 (SELECT COUNT(*) FROM replies WHERE post_id = ?) AS replies,
+                 EXISTS(SELECT 1 FROM likes WHERE post_id = ? AND user_id = ?) AS liked,
+                 EXISTS(SELECT 1 FROM reposts WHERE post_id = ? AND user_id = ?) AS reposted,
+                 EXISTS(SELECT 1 FROM bookmarks WHERE post_id = ? AND user_id = ?) AS bookmarked""",
+            (post_id, post_id, post_id, post_id, viewer_id or -1, post_id, viewer_id or -1,
+             post_id, viewer_id or -1),
+        ).fetchone()
+        author = db().execute("SELECT * FROM users WHERE id = ?", (post["user_id"],)).fetchone()
+        return {
+            "id": post_id, "content": post["content"], "created_at": post["created_at"],
+            "user": user_payload(author, viewer_id), "likes": stats["likes"],
+            "reposts": stats["reposts"], "replies": stats["replies"],
+            "liked": bool(stats["liked"]), "reposted": bool(stats["reposted"]),
+            "bookmarked": bool(stats["bookmarked"]),
+        }
+
+    def notify(recipient_id: int, actor_id: int, kind: str, post_id: int | None = None) -> None:
+        if recipient_id != actor_id:
+            db().execute(
+                "INSERT INTO notifications(recipient_id, actor_id, kind, post_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                (recipient_id, actor_id, kind, post_id, utc_now()),
+            )
+
+    def message_payload(row: sqlite3.Row) -> dict[str, Any]:
+        sender = db().execute("SELECT * FROM users WHERE id = ?", (row["sender_id"],)).fetchone()
+        recipient = db().execute("SELECT * FROM users WHERE id = ?", (row["recipient_id"],)).fetchone()
+        return {"id": row["id"], "sender": user_payload(sender), "recipient": user_payload(recipient),
+                "content": row["content"], "created_at": row["created_at"]}
+
+    def current_id() -> int | None:
+        user = require_user()
+        return user["id"] if user else None
+
+    @app.get("/")
+    def index():
+        index_path = BASE_DIR / "index.html"
+        if not index_path.is_file():
+            return error("index.html is not present yet", 404)
+        return send_file(index_path)
+
+    @app.get("/manifest.webmanifest")
+    def pwa_manifest():
+        path = BASE_DIR / "manifest.webmanifest"
+        if not path.is_file():
+            return error("PWA manifest is not present", 404)
+        response = send_file(path, mimetype="application/manifest+json", max_age=0, conditional=False)
+        response.headers["Cache-Control"] = "no-cache"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    @app.get("/service-worker.js")
+    def pwa_service_worker():
+        path = BASE_DIR / "service-worker.js"
+        if not path.is_file():
+            return error("PWA service worker is not present", 404)
+        response = send_file(path, mimetype="application/javascript", max_age=0, conditional=False)
+        response.headers["Cache-Control"] = "no-cache"
+        response.headers["Service-Worker-Allowed"] = "/"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    @app.get("/icons/<icon_name>")
+    def pwa_icon(icon_name: str):
+        # Serve only the named app icons; never expose arbitrary filesystem paths.
+        if icon_name not in {"kinloop-180.png", "kinloop-192.png", "kinloop-512.png", "kinloop-maskable-512.png"}:
+            return error("Icon not found", 404)
+        path = BASE_DIR / "icons" / icon_name
+        if not path.is_file():
+            return error("Icon not found", 404)
+        response = send_file(path, mimetype="image/png", max_age=0, conditional=False)
+        response.headers["Cache-Control"] = "public, max-age=3600"
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        return response
+
+    @app.post("/api/register")
+    def register():
+        data = json_body()
+        if data is None:
+            return error("Expected a JSON object", 400)
+        name = data.get("name")
+        username = data.get("username")
+        email = data.get("email")
+        password = data.get("password")
+        if not all(isinstance(x, str) for x in (name, username, email, password)):
+            return error("name, username, email and password are required", 400)
+        name, username, email = name.strip(), username.strip(), email.strip().lower()
+        if not name or len(name) > 80:
+            return error("Name must be 1–80 characters", 400)
+        if not USERNAME_RE.fullmatch(username):
+            return error("Username must be 3–30 letters, numbers or underscores", 400)
+        if len(email) > 254 or not EMAIL_RE.fullmatch(email):
+            return error("Enter a valid email address", 400)
+        if len(password) < 8 or len(password) > 128:
+            return error("Password must be 8–128 characters", 400)
+        try:
+            cur = db().execute(
+                "INSERT INTO users(name, username, email, password_hash, created_at) VALUES (?, ?, ?, ?, ?)",
+                (name, username, email, generate_password_hash(password), utc_now()),
+            )
+            db().commit()
+        except sqlite3.IntegrityError:
+            db().rollback()
+            return error("Email or username is already registered", 409)
+        session.clear()
+        session["user_id"] = cur.lastrowid
+        created = db().execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return jsonify(user=user_payload(created, created["id"])), 201
+
+    @app.post("/api/login")
+    def login():
+        data = json_body()
+        if data is None or not isinstance(data.get("email"), str) or not isinstance(data.get("password"), str):
+            return error("Email and password are required", 400)
+        user = db().execute("SELECT * FROM users WHERE email = ? COLLATE NOCASE", (data["email"].strip(),)).fetchone()
+        if user is None or not check_password_hash(user["password_hash"], data["password"]):
+            return error("Invalid email or password", 401)
+        session.clear()
+        session["user_id"] = user["id"]
+        return jsonify(user=user_payload(user, user["id"]))
+
+    @app.post("/api/logout")
+    def logout():
+        session.clear()
+        return jsonify(ok=True)
+
+    @app.get("/api/me")
+    def me():
+        user = require_user()
+        return jsonify(user=user_payload(user, user["id"]) if user else None)
+
+    @app.patch("/api/me")
+    def update_me():
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        data = json_body()
+        if data is None:
+            return error("Expected a JSON object", 400)
+        allowed = {"name": (80, True), "headline": (160, False), "bio": (1000, False)}
+        updates: dict[str, str] = {}
+        for key, (max_len, required) in allowed.items():
+            if key in data:
+                val = data[key]
+                if not isinstance(val, str) or (required and not val.strip()) or len(val.strip()) > max_len:
+                    return error(f"{key} must be a valid string of at most {max_len} characters", 400)
+                updates[key] = val.strip()
+        if not updates:
+            return error("No editable profile fields supplied", 400)
+        assignments = ", ".join(f"{key} = ?" for key in updates)
+        db().execute(f"UPDATE users SET {assignments} WHERE id = ?", (*updates.values(), user["id"]))
+        db().commit()
+        user = db().execute("SELECT * FROM users WHERE id = ?", (user["id"],)).fetchone()
+        return jsonify(user=user_payload(user, user["id"]))
+
+    @app.get("/api/feed")
+    def feed():
+        viewer = current_id()
+        events = db().execute(
+            """SELECT post_id, created_at, user_id AS actor_id, 1 AS is_repost
+                 FROM reposts
+               UNION ALL
+               SELECT id AS post_id, created_at, user_id AS actor_id, 0 AS is_repost
+                 FROM posts
+               ORDER BY created_at DESC, post_id DESC LIMIT 100"""
+        ).fetchall()
+        posts = []
+        for event in events:
+            post = db().execute("SELECT * FROM posts WHERE id = ?", (event["post_id"],)).fetchone()
+            if post is None:
+                continue
+            payload = post_payload(post, viewer)
+            if event["is_repost"]:
+                reposter = db().execute("SELECT * FROM users WHERE id = ?", (event["actor_id"],)).fetchone()
+                payload["reposted_by"] = user_payload(reposter, viewer)
+            posts.append(payload)
+        return jsonify(posts=posts)
+
+    @app.post("/api/posts")
+    def create_post():
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        data = json_body()
+        content = data.get("content") if data else None
+        if not isinstance(content, str) or not content.strip() or len(content.strip()) > 5000:
+            return error("Post content must be 1–5000 characters", 400)
+        cur = db().execute("INSERT INTO posts(user_id, content, created_at) VALUES (?, ?, ?)", (user["id"], content.strip(), utc_now()))
+        db().commit()
+        post = db().execute("SELECT * FROM posts WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return jsonify(post=post_payload(post, user["id"])), 201
+
+    def post_for_id(raw_id: str) -> sqlite3.Row | None:
+        if not raw_id.isdigit():
+            return None
+        return db().execute("SELECT * FROM posts WHERE id = ?", (int(raw_id),)).fetchone()
+
+    @app.post("/api/posts/<post_id>/like")
+    def toggle_like(post_id: str):
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        post = post_for_id(post_id)
+        if post is None:
+            return error("Post not found", 404)
+        existing = db().execute("SELECT 1 FROM likes WHERE user_id = ? AND post_id = ?", (user["id"], post["id"])).fetchone()
+        if existing:
+            db().execute("DELETE FROM likes WHERE user_id = ? AND post_id = ?", (user["id"], post["id"]))
+            liked = False
+        else:
+            db().execute("INSERT INTO likes(user_id, post_id, created_at) VALUES (?, ?, ?)", (user["id"], post["id"], utc_now()))
+            notify(post["user_id"], user["id"], "like", post["id"])
+            liked = True
+        db().commit()
+        return jsonify(post=post_payload(post, user["id"]), liked=liked)
+
+    @app.post("/api/posts/<post_id>/repost")
+    def toggle_repost(post_id: str):
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        post = post_for_id(post_id)
+        if post is None:
+            return error("Post not found", 404)
+        existing = db().execute("SELECT 1 FROM reposts WHERE user_id = ? AND post_id = ?", (user["id"], post["id"])).fetchone()
+        if existing:
+            db().execute("DELETE FROM reposts WHERE user_id = ? AND post_id = ?", (user["id"], post["id"]))
+            reposted = False
+        else:
+            db().execute("INSERT INTO reposts(user_id, post_id, created_at) VALUES (?, ?, ?)", (user["id"], post["id"], utc_now()))
+            reposted = True
+        db().commit()
+        return jsonify(post=post_payload(post, user["id"]), reposted=reposted)
+
+    @app.post("/api/posts/<post_id>/replies")
+    def create_reply(post_id: str):
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        post = post_for_id(post_id)
+        if post is None:
+            return error("Post not found", 404)
+        data = json_body()
+        content = data.get("content") if data else None
+        if not isinstance(content, str) or not content.strip() or len(content.strip()) > 2000:
+            return error("Reply content must be 1–2000 characters", 400)
+        cur = db().execute("INSERT INTO replies(user_id, post_id, content, created_at) VALUES (?, ?, ?, ?)", (user["id"], post["id"], content.strip(), utc_now()))
+        notify(post["user_id"], user["id"], "reply", post["id"])
+        db().commit()
+        row = db().execute("SELECT * FROM replies WHERE id = ?", (cur.lastrowid,)).fetchone()
+        reply = {"id": row["id"], "content": row["content"], "created_at": row["created_at"],
+                 "user": user_payload(user, user["id"])}
+        return jsonify(reply=reply), 201
+
+    @app.get("/api/posts/<post_id>/replies")
+    def get_replies(post_id: str):
+        post = post_for_id(post_id)
+        if post is None:
+            return error("Post not found", 404)
+        viewer = current_id()
+        rows = db().execute("SELECT * FROM replies WHERE post_id = ? ORDER BY created_at, id", (post["id"],)).fetchall()
+        replies = []
+        for row in rows:
+            author = db().execute("SELECT * FROM users WHERE id = ?", (row["user_id"],)).fetchone()
+            replies.append({"id": row["id"], "content": row["content"], "created_at": row["created_at"], "user": user_payload(author, viewer)})
+        return jsonify(replies=replies)
+
+    @app.get("/api/users")
+    def search_users():
+        query = request.args.get("q", "").strip()
+        viewer = current_id()
+        if len(query) > 100:
+            return error("Search query must be at most 100 characters", 400)
+        if query:
+            rows = db().execute("SELECT * FROM users WHERE username LIKE ? ESCAPE '\\' OR name LIKE ? ESCAPE '\\' ORDER BY username LIMIT 50",
+                                (f"%{query.replace('%', r'\%').replace('_', r'\_')}%", f"%{query.replace('%', r'\%').replace('_', r'\_')}%" )).fetchall()
+        else:
+            rows = db().execute("SELECT * FROM users ORDER BY created_at DESC, id DESC LIMIT 50").fetchall()
+        return jsonify(users=[user_payload(row, viewer) for row in rows])
+
+    @app.get("/api/users/<username>")
+    def get_user(username: str):
+        user = db().execute("SELECT * FROM users WHERE username = ? COLLATE NOCASE", (username,)).fetchone()
+        if user is None:
+            return error("User not found", 404)
+        viewer = current_id()
+        rows = db().execute("SELECT * FROM posts WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 100", (user["id"],)).fetchall()
+        return jsonify(user=user_payload(user, viewer), posts=[post_payload(row, viewer) for row in rows])
+
+    @app.post("/api/users/<username>/follow")
+    def toggle_follow(username: str):
+        viewer = require_user()
+        if viewer is None:
+            return error("Authentication required", 401)
+        target = db().execute("SELECT * FROM users WHERE username = ? COLLATE NOCASE", (username,)).fetchone()
+        if target is None:
+            return error("User not found", 404)
+        if target["id"] == viewer["id"]:
+            return error("You cannot follow yourself", 400)
+        exists = db().execute("SELECT 1 FROM follows WHERE follower_id = ? AND following_id = ?", (viewer["id"], target["id"])).fetchone()
+        if exists:
+            db().execute("DELETE FROM follows WHERE follower_id = ? AND following_id = ?", (viewer["id"], target["id"]))
+            following = False
+        else:
+            db().execute("INSERT INTO follows(follower_id, following_id, created_at) VALUES (?, ?, ?)", (viewer["id"], target["id"], utc_now()))
+            notify(target["id"], viewer["id"], "follow")
+            following = True
+        db().commit()
+        target = db().execute("SELECT * FROM users WHERE id = ?", (target["id"],)).fetchone()
+        return jsonify(user=user_payload(target, viewer["id"]), following=following)
+
+
+    @app.post("/api/posts/<post_id>/bookmark")
+    def toggle_bookmark(post_id: str):
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        post = post_for_id(post_id)
+        if post is None:
+            return error("Post not found", 404)
+        existing = db().execute("SELECT 1 FROM bookmarks WHERE user_id = ? AND post_id = ?", (user["id"], post["id"])).fetchone()
+        if existing:
+            db().execute("DELETE FROM bookmarks WHERE user_id = ? AND post_id = ?", (user["id"], post["id"]))
+            bookmarked = False
+        else:
+            db().execute("INSERT INTO bookmarks(user_id, post_id, created_at) VALUES (?, ?, ?)", (user["id"], post["id"], utc_now()))
+            bookmarked = True
+        db().commit()
+        return jsonify(post=post_payload(post, user["id"]), bookmarked=bookmarked)
+
+    @app.get("/api/bookmarks")
+    def get_bookmarks():
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        rows = db().execute(
+            "SELECT posts.* FROM posts JOIN bookmarks ON bookmarks.post_id = posts.id "
+            "WHERE bookmarks.user_id = ? ORDER BY bookmarks.created_at DESC, posts.id DESC",
+            (user["id"],),
+        ).fetchall()
+        return jsonify(posts=[post_payload(row, user["id"]) for row in rows])
+
+    @app.get("/api/messages")
+    def get_conversations():
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        rows = db().execute(
+            """SELECT m.*, CASE WHEN m.sender_id = ? THEN m.recipient_id ELSE m.sender_id END AS other_id
+                 FROM messages m WHERE m.sender_id = ? OR m.recipient_id = ?
+                 ORDER BY m.created_at DESC, m.id DESC""",
+            (user["id"], user["id"], user["id"]),
+        ).fetchall()
+        latest = {}
+        for row in rows:
+            if row["other_id"] not in latest:
+                latest[row["other_id"]] = row
+        conversations = []
+        for other_id, row in latest.items():
+            other = db().execute("SELECT * FROM users WHERE id = ?", (other_id,)).fetchone()
+            conversations.append({"user": user_payload(other, user["id"]), "last_message": row["content"],
+                                  "created_at": row["created_at"]})
+        return jsonify(conversations=conversations)
+
+    @app.route("/api/messages/<username>", methods=["GET", "POST"])
+    def direct_messages(username: str):
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        other = db().execute("SELECT * FROM users WHERE username = ? COLLATE NOCASE", (username,)).fetchone()
+        if other is None:
+            return error("User not found", 404)
+        if other["id"] == user["id"]:
+            return error("You cannot message yourself", 400)
+        if request.method == "GET":
+            rows = db().execute(
+                """SELECT * FROM messages WHERE
+                     (sender_id = ? AND recipient_id = ?) OR (sender_id = ? AND recipient_id = ?)
+                   ORDER BY created_at, id""",
+                (user["id"], other["id"], other["id"], user["id"]),
+            ).fetchall()
+            return jsonify(messages=[message_payload(row) for row in rows])
+        data = json_body()
+        content = data.get("content") if data else None
+        if not isinstance(content, str) or not content.strip() or len(content.strip()) > 5000:
+            return error("Message content must be 1–5000 characters", 400)
+        cur = db().execute(
+            "INSERT INTO messages(sender_id, recipient_id, content, created_at) VALUES (?, ?, ?, ?)",
+            (user["id"], other["id"], content.strip(), utc_now()),
+        )
+        notify(other["id"], user["id"], "message")
+        db().commit()
+        row = db().execute("SELECT * FROM messages WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return jsonify(ok=True, message=message_payload(row)), 201
+
+    @app.get("/api/notifications")
+    def get_notifications():
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        rows = db().execute("SELECT * FROM notifications WHERE recipient_id = ? ORDER BY created_at DESC, id DESC LIMIT 100",
+                            (user["id"],)).fetchall()
+        notifications = []
+        for row in rows:
+            actor = db().execute("SELECT * FROM users WHERE id = ?", (row["actor_id"],)).fetchone()
+            notifications.append({"id": row["id"], "actor": user_payload(actor, user["id"]), "kind": row["kind"],
+                                  "post_id": row["post_id"], "created_at": row["created_at"], "read": bool(row["read"])})
+        return jsonify(notifications=notifications)
+
+    @app.post("/api/notifications/read")
+    def mark_notifications_read():
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        cur = db().execute("UPDATE notifications SET read = 1 WHERE recipient_id = ? AND read = 0", (user["id"],))
+        db().commit()
+        return jsonify(ok=True, updated=cur.rowcount)
+
+    def job_payload(row: sqlite3.Row) -> dict[str, Any]:
+        author = db().execute("SELECT * FROM users WHERE id = ?", (row["user_id"],)).fetchone()
+        return {"id": row["id"], "title": row["title"], "company": row["company"], "location": row["location"],
+                "description": row["description"], "url": row["url"], "created_at": row["created_at"],
+                "user": user_payload(author)}
+
+    @app.get("/api/jobs")
+    def get_jobs():
+        rows = db().execute("SELECT * FROM jobs ORDER BY created_at DESC, id DESC LIMIT 100").fetchall()
+        return jsonify(jobs=[job_payload(row) for row in rows])
+
+    @app.post("/api/jobs")
+    def create_job():
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        data = json_body()
+        if data is None:
+            return error("Expected a JSON object", 400)
+        limits = {"title": 150, "company": 150, "location": 150, "description": 5000}
+        values = {}
+        for field, max_len in limits.items():
+            value = data.get(field)
+            if not isinstance(value, str) or not value.strip() or len(value.strip()) > max_len:
+                return error(f"{field} must be 1–{max_len} characters", 400)
+            values[field] = value.strip()
+        url = data.get("url", "")
+        if not isinstance(url, str) or len(url.strip()) > 2048:
+            return error("url must be a valid http(s) URL or blank", 400)
+        url = url.strip()
+        if url:
+            try:
+                parsed = urlparse(url)
+                hostname = parsed.hostname
+                parsed.port  # Access validates malformed or out-of-range ports.
+            except ValueError:
+                return error("url must be a valid http(s) URL or blank", 400)
+            if (parsed.scheme.lower() not in {"http", "https"} or not hostname
+                    or any(char.isspace() for char in url)):
+                return error("url must be a valid http(s) URL or blank", 400)
+        cur = db().execute(
+            "INSERT INTO jobs(user_id, title, company, location, description, url, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (user["id"], values["title"], values["company"], values["location"], values["description"], url, utc_now()),
+        )
+        db().commit()
+        row = db().execute("SELECT * FROM jobs WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return jsonify(job=job_payload(row)), 201
+
+    @app.errorhandler(413)
+    def too_large(_exc):
+        return error("Request body is too large", 413)
+
+    init_db()
+    return app
+
+
+app = create_app()
+
+if __name__ == "__main__":
+    # Local development only; use a production WSGI server for deployment.
+    app.run(host="127.0.0.1", port=int(os.environ.get("PORT", "5000")), debug=False)
