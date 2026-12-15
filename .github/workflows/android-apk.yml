@@ -36,6 +36,9 @@ jobs:
       - name: Generate Android project
         run: npx cap add android
         working-directory: mobile
+      - name: Apply Android WebView session-cookie policy
+        run: install -D android-overrides/MainActivity.java android/app/src/main/java/org/kinloop/app/MainActivity.java
+        working-directory: mobile
       - name: Sync Android project
         run: npx cap sync android
         working-directory: mobile
