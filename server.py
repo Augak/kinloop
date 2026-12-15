@@ -52,6 +52,13 @@ CREATE TABLE IF NOT EXISTS posts (
     created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS posts_created_idx ON posts(created_at DESC, id DESC);
+CREATE TABLE IF NOT EXISTS post_views (
+    viewer_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
+    viewed_at TEXT NOT NULL,
+    PRIMARY KEY (viewer_id, post_id)
+);
+CREATE INDEX IF NOT EXISTS post_views_post_idx ON post_views(post_id, viewer_id);
 CREATE TABLE IF NOT EXISTS likes (
     user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
     post_id INTEGER NOT NULL REFERENCES posts(id) ON DELETE CASCADE,
@@ -404,17 +411,18 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
                  (SELECT COUNT(*) FROM likes WHERE post_id = ?) AS likes,
                  (SELECT COUNT(*) FROM reposts WHERE post_id = ?) AS reposts,
                  (SELECT COUNT(*) FROM replies WHERE post_id = ?) AS replies,
+                 (SELECT COUNT(*) FROM post_views WHERE post_id = ?) AS views,
                  EXISTS(SELECT 1 FROM likes WHERE post_id = ? AND user_id = ?) AS liked,
                  EXISTS(SELECT 1 FROM reposts WHERE post_id = ? AND user_id = ?) AS reposted,
                  EXISTS(SELECT 1 FROM bookmarks WHERE post_id = ? AND user_id = ?) AS bookmarked""",
-            (post_id, post_id, post_id, post_id, viewer_id or -1, post_id, viewer_id or -1,
+            (post_id, post_id, post_id, post_id, post_id, viewer_id or -1, post_id, viewer_id or -1,
              post_id, viewer_id or -1),
         ).fetchone()
         author = db().execute("SELECT * FROM users WHERE id = ?", (post["user_id"],)).fetchone()
         return {
             "id": post_id, "content": post["content"], "created_at": post["created_at"],
             "user": user_payload(author, viewer_id), "likes": stats["likes"],
-            "reposts": stats["reposts"], "replies": stats["replies"],
+            "reposts": stats["reposts"], "replies": stats["replies"], "views": stats["views"],
             "liked": bool(stats["liked"]), "reposted": bool(stats["reposted"]),
             "bookmarked": bool(stats["bookmarked"]),
         }
@@ -771,6 +779,23 @@ def create_app(test_config: dict[str, Any] | None = None) -> Flask:
         if not raw_id.isdigit():
             return None
         return db().execute("SELECT * FROM posts WHERE id = ?", (int(raw_id),)).fetchone()
+
+    @app.post("/api/posts/<post_id>/view")
+    def record_post_view(post_id: str):
+        """Count one view per authenticated account and post, across sessions."""
+        user = require_user()
+        if user is None:
+            return error("Authentication required", 401)
+        post = post_for_id(post_id)
+        if post is None:
+            return error("Post not found", 404)
+        inserted = db().execute(
+            "INSERT OR IGNORE INTO post_views(viewer_id, post_id, viewed_at) VALUES (?, ?, ?)",
+            (user["id"], post["id"], utc_now()),
+        ).rowcount == 1
+        views = db().execute("SELECT COUNT(*) FROM post_views WHERE post_id = ?", (post["id"],)).fetchone()[0]
+        db().commit()
+        return jsonify(views=views, recorded=inserted)
 
     @app.post("/api/posts/<post_id>/like")
     def toggle_like(post_id: str):
