@@ -148,13 +148,14 @@
   }, true);
   document.addEventListener('DOMContentLoaded', async () => {
     addSettingsButton();
+    // Signed-out or offline preference lookups are not registration failures.
+    let prefs;
+    try { prefs = await api('/push/preferences'); } catch (_) { return; }
+    if (!prefs.enabled || !prefs.ready) return;
     try {
-      const prefs = await api('/push/preferences');
-      if (prefs.enabled) {
-        await setupListeners();
-        await configureNotificationChannel();
-        await plugin.register();
-      }
+      await setupListeners();
+      await configureNotificationChannel();
+      await plugin.register();
     } catch (_) { window.dispatchEvent(new CustomEvent('kinloop-push-error')); }
   });
   // App scripts may have already fired DOMContentLoaded before this script is evaluated.
