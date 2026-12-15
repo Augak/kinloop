@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - "mobile/**"
+      - "icon-square.png"
       - ".github/workflows/android-apk.yml"
 jobs:
   build-debug-apk:
@@ -21,6 +22,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
+      - name: Install icon image dependency
+        run: python3 -m pip install --disable-pip-version-check Pillow
+      - name: Verify Android icon generator
+        run: python3 -m unittest discover -s scripts -p 'test_android_icons.py'
+        working-directory: mobile
       - name: Install Capacitor dependencies
         run: npm install --no-audit --no-fund
         working-directory: mobile
@@ -32,6 +38,9 @@ jobs:
         working-directory: mobile
       - name: Sync Android project
         run: npx cap sync android
+        working-directory: mobile
+      - name: Generate and verify Kinloop launcher icons
+        run: python3 scripts/generate_android_icons.py
         working-directory: mobile
       - name: Build debug APK
         run: ./gradlew --no-daemon assembleDebug
